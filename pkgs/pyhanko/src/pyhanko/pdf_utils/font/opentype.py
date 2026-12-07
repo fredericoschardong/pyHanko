@@ -5,6 +5,7 @@ OTF parsing and subsetting, and on HarfBuzz (via ``uharfbuzz``) for shaping.
 """
 
 import logging
+import os
 from binascii import hexlify
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -31,7 +32,7 @@ except ImportError as import_err:  # pragma: nocover
     )
 
 
-__all__ = ['GlyphAccumulator', 'GlyphAccumulatorFactory']
+__all__ = ['GlyphAccumulator', 'GlyphAccumulatorFactory', 'PrebuiltFontSubset']
 
 # TODO: the holy grail would be to integrate PDF font resource management
 #  and rendering with a battle-tested text layout engine like Pango.
@@ -328,6 +329,19 @@ def _predrop_layout_tables(tt: ttLib.TTFont, options: subset.Options):
         del tt[tag]
 
 
+def _default_subset_options() -> subset.Options:
+    options = subset.Options(layout_closure=False)
+    options.drop_tables += ['GPOS', 'GDEF', 'GSUB']
+    return options
+
+
+def _subset_font(tt: ttLib.TTFont, gids, options: subset.Options):
+    _predrop_layout_tables(tt, options)
+    subsetter: subset.Subsetter = subset.Subsetter(options=options)
+    subsetter.populate(gids=list(gids))
+    subsetter.subset(tt)
+
+
 def _read_ps_name(tt: ttLib.TTFont) -> str:
     ps_name = None
     try:
@@ -378,6 +392,10 @@ class GlyphAccumulator(FontEngine):
     :param obj_stream:
         Try to put font-related objects into a particular object stream, if
         specified.
+    :param prebuilt_subset:
+        Font data prepared ahead of time with :class:`PrebuiltFontSubset`.
+        If specified, ``font_handle`` is ignored and may be ``None``.
+        See :class:`PrebuiltFontSubset` for details.
     """
 
     def __init__(
@@ -391,15 +409,27 @@ class GlyphAccumulator(FontEngine):
         writing_direction=None,
         bcp47_lang_code=None,
         obj_stream=None,
+        *,
+        prebuilt_subset: 'PrebuiltFontSubset | None' = None,
     ):
-        # harfbuzz expects bytes
-        font_handle.seek(0)
-        font_bytes = font_handle.read()
-        font_handle.seek(0)
-        face = hb.Face(font_bytes)
+        self._prebuilt = prebuilt_subset
+        if prebuilt_subset is not None:
+            # The TTFont is shared between font engines, and only read from.
+            # It is swapped for a private copy before subsetting, should that
+            # turn out to be necessary.
+            face = prebuilt_subset._hb_face
+            tt = prebuilt_subset._tt
+            base_ps_name = prebuilt_subset._base_ps_name
+        else:
+            # harfbuzz expects bytes
+            font_handle.seek(0)
+            font_bytes = font_handle.read()
+            font_handle.seek(0)
+            face = hb.Face(font_bytes)
+            tt = ttLib.TTFont(font_handle)
+            base_ps_name = _read_ps_name(tt)
         self.hb_font = hb.Font(face)
-        self.tt = tt = ttLib.TTFont(font_handle)
-        base_ps_name = _read_ps_name(tt)
+        self.tt = tt
         super().__init__(
             writer,
             base_ps_name,
@@ -432,7 +462,8 @@ class GlyphAccumulator(FontEngine):
         self.units_per_em = tt['head'].unitsPerEm
 
         self._glyphs: dict[int, tuple[int, int]] = {}
-        self._glyph_set = tt.getGlyphSet(preferCFF=True)
+        if prebuilt_subset is None:
+            self._glyph_set = tt.getGlyphSet(preferCFF=True)
 
         self._cid_to_unicode: dict[int, str] = {}
         self.__reverse_cmap = None
@@ -453,6 +484,8 @@ class GlyphAccumulator(FontEngine):
 
     @property
     def _reverse_cmap(self):
+        if self._prebuilt is not None:
+            return self._prebuilt._reverse_cmap
         if self.__reverse_cmap is None:
             self.__reverse_cmap = self.tt['cmap'].buildReversed()
         return self.__reverse_cmap
@@ -463,6 +496,11 @@ class GlyphAccumulator(FontEngine):
         except KeyError:
             pass
 
+        if self._prebuilt is not None:
+            # TrueType outlines, so CIDs are GIDs (see below)
+            width = self._prebuilt._advance_widths[glyph_id]
+            self._glyphs[glyph_id] = result = glyph_id, width
+            return result
         if not self.use_raw_gids:
             cid_str = self.cff_charset[glyph_id]
             current_cid = int(cid_str[3:])
@@ -615,8 +653,7 @@ class GlyphAccumulator(FontEngine):
 
     def _extract_subset(self, options: subset.Options | None = None):
         if options is None:
-            options = subset.Options(layout_closure=False)
-            options.drop_tables += ['GPOS', 'GDEF', 'GSUB']
+            options = _default_subset_options()
 
         if self.use_raw_gids:
             # Have to retain GIDs in the Type2 (non-CFF) case, since we don't
@@ -637,10 +674,7 @@ class GlyphAccumulator(FontEngine):
             # TODO look into how that works
             options.retain_gids = True
 
-        _predrop_layout_tables(self.tt, options)
-        subsetter: subset.Subsetter = subset.Subsetter(options=options)
-        subsetter.populate(gids=list(self._glyphs.keys()))
-        subsetter.subset(self.tt)
+        _subset_font(self.tt, self._glyphs.keys(), options)
 
     def prepare_write(self):
         """
@@ -658,7 +692,14 @@ class GlyphAccumulator(FontEngine):
         if self._write_prepared:
             return
         if not self._subset_created:
-            self._extract_subset()
+            prebuilt = self._prebuilt
+            if prebuilt is not None and self._glyphs.keys() <= prebuilt._gids:
+                assert isinstance(self.cidfont_obj, CIDFontType2)
+                self.cidfont_obj._prebuilt_font_program = prebuilt
+            else:
+                if prebuilt is not None:
+                    self._use_private_font_copy(prebuilt)
+                self._extract_subset()
             self._subset_created = True
         writer = self.writer
         obj_stream = self.obj_stream
@@ -675,8 +716,132 @@ class GlyphAccumulator(FontEngine):
         writer.add_object(type0, obj_stream, idnum=self._font_ref.idnum)
         self._write_prepared = True
 
+    def _use_private_font_copy(self, prebuilt: 'PrebuiltFontSubset'):
+        # Subsetting modifies the font in place, so we can't do that to
+        # the shared one.
+        self.tt = tt = ttLib.TTFont(BytesIO(prebuilt._font_bytes))
+        self.cidfont_obj._tt = tt
+
     def as_resource(self) -> generic.IndirectObject:
         return self._font_ref
+
+
+class PrebuiltFontSubset:
+    """
+    A TrueType font prepared once, for repeated embedding.
+
+    For every document, :class:`GlyphAccumulator` normally parses the font,
+    reads glyph metrics and computes a font subset with only the glyphs
+    used in that document. When the same font is embedded in many documents
+    (e.g. in a text stamp added to every document a signing service
+    processes), that work is repeated over and over, and can easily be the
+    most expensive part of stamping a document.
+
+    A :class:`PrebuiltFontSubset` does this work ahead of time. It holds the
+    parsed font, its metrics, and a font subset containing the glyphs for a
+    fixed set of characters, together with the glyphs the font's ``GSUB``
+    table can substitute for them (e.g. ligatures).
+    A font engine using it embeds the prebuilt subset as-is when it covers
+    all glyphs the engine has used, and computes a subset in the usual way
+    otherwise. The text-showing operators, glyph widths and ``ToUnicode`` map
+    in the output are the same in both cases; the only difference is that the
+    embedded font program may contain glyphs that the document does not use.
+
+    The trade-off is file size: the prebuilt subset is always embedded in
+    full. For example, a prebuilt subset of Noto Sans covering the printable
+    Latin-1 characters adds about 13 kB to every document, while a subset
+    for a short stamp text typically takes 2--3 kB.
+
+    Instances are not modified after construction, and can be shared between
+    font engines and between threads.
+
+    .. note::
+        Only fonts with TrueType outlines (i.e. a ``glyf`` table) are
+        supported.
+
+    :param font_file:
+        Path to the OTF/TTF font to load.
+    :param chars:
+        The characters whose glyphs should be included in the prebuilt subset.
+        Characters that the font does not support are ignored.
+    :raises ValueError:
+        If the font does not have TrueType outlines.
+    """
+
+    def __init__(self, font_file: str, chars: str):
+        with open(font_file, 'rb') as f:
+            font_bytes = f.read()
+        tt = ttLib.TTFont(BytesIO(font_bytes))
+        if 'glyf' not in tt:
+            raise ValueError(
+                "Prebuilt subsets are only supported for fonts with TrueType "
+                "outlines."
+            )
+        self.font_file = font_file
+        """
+        Path to the font file.
+        """
+
+        self.chars = chars
+        """
+        The characters whose glyphs are part of the prebuilt subset.
+        """
+
+        self._font_bytes = font_bytes
+        self._hb_face = hb.Face(font_bytes)
+
+        # Load everything that font engines read from the font upfront, so
+        # that sharing the TTFont doesn't involve any lazy loading later.
+        for tag in ('head', 'hhea', 'maxp', 'OS/2', 'post', 'name', 'hmtx'):
+            tt[tag]
+        self._tt = tt
+        self._base_ps_name = _read_ps_name(tt)
+        hmtx = tt['hmtx']
+        self._advance_widths = tuple(
+            hmtx[glyph_name][0] for glyph_name in tt.getGlyphOrder()
+        )
+        self._reverse_cmap = tt['cmap'].buildReversed()
+
+        self._gids = gids = self._closure(font_bytes, chars)
+
+        subset_tt = ttLib.TTFont(BytesIO(font_bytes))
+        options = _default_subset_options()
+        # Same reasoning as in GlyphAccumulator._extract_subset
+        options.retain_gids = True
+        _subset_font(subset_tt, gids, options)
+        font_buf = BytesIO()
+        subset_tt.save(font_buf)
+        self._font_program = font_program = font_buf.getvalue()
+        stream = generic.StreamObject(stream_data=font_program)
+        stream.compress()
+        self._font_program_encoded = stream.encoded_data
+
+    def _closure(self, font_bytes: bytes, chars: str) -> frozenset[int]:
+        # Glyphs for the characters themselves, the glyphs the GSUB
+        # table can map them to, and composite glyph components.
+        options = subset.Options()
+        options.retain_gids = True
+        subsetter = subset.Subsetter(options=options)
+        subsetter.populate(text=chars)
+        subsetter.subset(ttLib.TTFont(BytesIO(font_bytes)))
+        return frozenset(
+            self._tt.getGlyphID(glyph_name)
+            for glyph_name in subsetter.glyphs_retained
+        )
+
+    @property
+    def glyph_ids(self) -> frozenset[int]:
+        """
+        The IDs of the glyphs in the prebuilt subset.
+        """
+        return self._gids
+
+    @property
+    def font_program(self) -> bytes:
+        """
+        The prebuilt font subset, as a TrueType font program.
+        """
+        return self._font_program
 
 
 class CIDFont(generic.DictionaryObject):
@@ -795,14 +960,23 @@ class CIDFontType2(CIDFont):
             subset_prefix=subset_prefix,
         )
         self['/CIDToGIDMap'] = pdf_name('/Identity')
+        self._prebuilt_font_program: PrebuiltFontSubset | None = None
 
     def set_font_file(self, writer: BasePdfFileWriter):
-        stream_buf = BytesIO()
-        self.tt_font.save(stream_buf)
-        stream_buf.seek(0)
+        prebuilt = self._prebuilt_font_program
+        if prebuilt is not None:
+            font_stream = generic.StreamObject(
+                {pdf_name('/Filter'): pdf_name('/FlateDecode')},
+                stream_data=prebuilt._font_program,
+                encoded_data=prebuilt._font_program_encoded,
+            )
+        else:
+            stream_buf = BytesIO()
+            self.tt_font.save(stream_buf)
+            stream_buf.seek(0)
 
-        font_stream = generic.StreamObject(stream_data=stream_buf.read())
-        font_stream.compress()
+            font_stream = generic.StreamObject(stream_data=stream_buf.read())
+            font_stream.compress()
         font_stream_ref = writer.add_object(font_stream)
         self._font_descriptor[pdf_name('/FontFile2')] = font_stream_ref
         return font_stream_ref
@@ -893,10 +1067,33 @@ class GlyphAccumulatorFactory(FontEngineFactory):
     object stream is passed in, and the writer supports object streams.
     """
 
+    prebuilt_subset: PrebuiltFontSubset | None = None
+    """
+    Font data prepared ahead of time from :attr:`font_file`, shared between
+    all glyph accumulators created by this factory.
+    See :class:`PrebuiltFontSubset`.
+
+    If ``None`` (the default), every glyph accumulator loads and subsets the
+    font from scratch.
+    """
+
+    def __post_init__(self):
+        prebuilt = self.prebuilt_subset
+        if prebuilt is not None and os.path.realpath(
+            prebuilt.font_file
+        ) != os.path.realpath(self.font_file):
+            raise ValueError(
+                f"Prebuilt subset was created from {prebuilt.font_file}, "
+                f"not from {self.font_file}."
+            )
+
     def create_font_engine(
         self, writer: 'BasePdfFileWriter', obj_stream=None
     ) -> GlyphAccumulator:
-        fh = open(self.font_file, 'rb')  # noqa: SIM115
+        if self.prebuilt_subset is not None:
+            fh = None
+        else:
+            fh = open(self.font_file, 'rb')  # noqa: SIM115
         if (
             obj_stream is None
             and writer.stream_xrefs
@@ -912,4 +1109,5 @@ class GlyphAccumulatorFactory(FontEngineFactory):
             writing_direction=self.writing_direction,
             bcp47_lang_code=self.bcp47_lang_code,
             obj_stream=obj_stream,
+            prebuilt_subset=self.prebuilt_subset,
         )

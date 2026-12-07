@@ -304,6 +304,29 @@ The layout of a text stamp can be tweaked to some degree, see
     ``appearance_text_params`` argument to
     :meth:`~.pyhanko.sign.signers.pdf_signer.PdfSigner.sign_pdf`.
 
+By default, every document that gets a stamp with a TrueType or OpenType font loads the font
+and embeds a subset containing only the glyphs it uses, which takes some time.
+Applications that stamp many documents with the same font can do part of that work once,
+with :class:`~.pyhanko.pdf_utils.font.opentype.PrebuiltFontSubset`, at the cost of embedding
+a larger font subset in each document. This only works for fonts with TrueType outlines.
+
+.. code-block:: python
+
+    import string
+
+    from pyhanko.pdf_utils.font import opentype
+
+    # Do this once, e.g. when your application starts.
+    # Documents whose stamp text only uses these characters reuse a font subset
+    # computed here, others are subsetted as usual.
+    prebuilt = opentype.PrebuiltFontSubset(
+        'path/to/NotoSans-Regular.ttf', string.printable
+    )
+
+    font = opentype.GlyphAccumulatorFactory(
+        'path/to/NotoSans-Regular.ttf', prebuilt_subset=prebuilt
+    )
+
 
 QR code stamps
 ^^^^^^^^^^^^^^

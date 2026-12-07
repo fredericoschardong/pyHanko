@@ -1,4 +1,5 @@
 import os
+import string
 from fractions import Fraction
 from io import BytesIO
 from pathlib import Path
@@ -7,7 +8,10 @@ import pytest
 from pyhanko.pdf_utils import generic, layout, writer
 from pyhanko.pdf_utils.content import ImportedPdfPage, RawContent
 from pyhanko.pdf_utils.decode_limits import DecodeLimits
-from pyhanko.pdf_utils.font.opentype import GlyphAccumulatorFactory
+from pyhanko.pdf_utils.font.opentype import (
+    GlyphAccumulatorFactory,
+    PrebuiltFontSubset,
+)
 from pyhanko.pdf_utils.images import PdfImage
 from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
 from pyhanko.pdf_utils.layout import (
@@ -219,10 +223,19 @@ def test_font_rewrite_idempotent(stream_xrefs):
 
 
 @with_layout_comparison
+@pytest.mark.parametrize('prebuilt', [True, False])
 @pytest.mark.parametrize('fixed_size', [True, False])
-def test_four_qr_stamps(fixed_size):
+def test_four_qr_stamps(fixed_size, prebuilt):
     # Share a font subset, the text is the same everywhere
-    gaf = GlyphAccumulatorFactory(NOTO_SANS, font_size=10)
+    gaf = GlyphAccumulatorFactory(
+        NOTO_SANS,
+        font_size=10,
+        prebuilt_subset=(
+            PrebuiltFontSubset(NOTO_SANS, string.printable)
+            if prebuilt
+            else None
+        ),
+    )
     w = empty_page()
     positions = ((10, 700), (10, 500), (10, 10), (260, 10))
     for qr_pos, (x, y) in zip(QRPosition, positions):
