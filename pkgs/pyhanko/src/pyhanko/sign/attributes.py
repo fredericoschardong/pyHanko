@@ -51,10 +51,16 @@ class CMSAttributeProvider:
 
     async def get_attribute(self, dry_run=False) -> cms.CMSAttribute | None:
         value = await self.build_attr_value(dry_run=dry_run)
-        if value is not None:
-            return simple_cms_attribute(self.attribute_type, value)
-        else:
+        if value is None:
             return None
+        if isinstance(value, core.Asn1Value):
+            # asn1crypto 1.5.1 re-encodes a value built from Python data,
+            # including all of its children, every time it is serialised.
+            # Sorting the SET OF that holds the attribute values and dumping
+            # the signed attributes repeat that many times over, while a copy
+            # retains its encoding.
+            value = value.copy()
+        return simple_cms_attribute(self.attribute_type, value)
 
 
 class SigningCertificateV2Provider(CMSAttributeProvider):

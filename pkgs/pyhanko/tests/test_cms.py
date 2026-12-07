@@ -2525,3 +2525,83 @@ def test_find_cms_attribute_iter_multiple_attributes_same_type():
     assert len(values) == 2
     assert values[0].native == b'digest1'
     assert values[1].native == b'digest2'
+
+
+class _FixedValueProvider(CMSAttributeProvider):
+    def __init__(self, attribute_type, value):
+        self.attribute_type = attribute_type
+        self.value = value
+
+    async def build_attr_value(self, dry_run=False):
+        return self.value
+
+
+def _builtin_attribute_providers():
+    return [
+        attributes.SigningCertificateV2Provider(
+            signing_cert=FROM_CA.signing_cert
+        ),
+        attributes.CMSAlgorithmProtectionProvider(
+            'sha256', FROM_CA.get_signature_mechanism_for_digest('sha256')
+        ),
+        attributes.SigningTimeProvider(datetime(2026, 1, 1, tzinfo=UTC)),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'provider',
+    _builtin_attribute_providers(),
+    ids=lambda prov: prov.attribute_type,
+)
+async def test_attribute_provider_encoding_unchanged(provider):
+    attr = await provider.get_attribute()
+    value = await provider.build_attr_value()
+    expected = simple_cms_attribute(provider.attribute_type, value)
+    assert attr.dump() == expected.dump()
+
+
+@pytest.mark.asyncio
+async def test_attribute_provider_value_not_reencoded(monkeypatch):
+    calls = 0
+    orig_set_contents = core.Sequence._set_contents
+
+    def counting_set_contents(self, force=False):
+        # only count re-encodings within the attribute value
+        nonlocal calls
+        if not isinstance(self, cms.CMSAttribute):
+            calls += 1
+        return orig_set_contents(self, force=force)
+
+    provider = attributes.SigningCertificateV2Provider(
+        signing_cert=FROM_CA.signing_cert
+    )
+    attr = await provider.get_attribute()
+    attrs = cms.CMSAttributes([attr])
+    attrs.dump()
+    monkeypatch.setattr(core.Sequence, '_set_contents', counting_set_contents)
+    attrs.dump()
+    attrs.dump()
+    assert calls == 0
+
+
+@pytest.mark.asyncio
+async def test_attribute_provider_tagged_value_encoding_unchanged():
+    value = core.Integer(5, explicit=0)
+    provider = _FixedValueProvider('1.3.6.1.4.1.99999.1', value)
+    attr = await provider.get_attribute()
+    expected = simple_cms_attribute('1.3.6.1.4.1.99999.1', value)
+    assert attr.dump() == expected.dump()
+
+
+@pytest.mark.asyncio
+async def test_attribute_provider_passes_through_native_value():
+    provider = _FixedValueProvider('content_type', 'data')
+    attr = await provider.get_attribute()
+    assert attr.dump() == simple_cms_attribute('content_type', 'data').dump()
+
+
+@pytest.mark.asyncio
+async def test_attribute_provider_none_value():
+    provider = _FixedValueProvider('content_type', None)
+    assert await provider.get_attribute() is None
